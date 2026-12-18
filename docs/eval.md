@@ -29,6 +29,19 @@ python eval/run_eval.py --limit 5 --json out.json
 
 这是评估口径，**不影响线上行为**（生产链路仍是渐进式）。
 
+### 检索失败如何计分
+
+每种模式都保留全部题目。正常返回空列表算检索成功但未命中。检索抛出异常时，
+该题仍计入总题数，在全题命中率、MRR@5 和 Recall@K 中得 0 分。
+例如两题中一题命中、另一题超时，全题命中率是 50%，成功请求命中率是 100%。
+
+`--json` 的汇总字段 `n`、`n_success`、`n_failed` 分别表示总题数、检索成功数和失败数。
+`source_hit` 按全部题目计算，`source_hit_success` 和平均检索延迟 `retrieval_latency`
+只统计成功请求。全部失败时后两项为 `null`，表格显示 `-`。
+逐题明细按输入顺序排列，失败题的 `retrieval_error` 记录异常类型，延迟为 `null`。
+
+在仓库根目录运行 `python -m unittest eval.test_run_eval` 可以离线验证这些指标。
+
 ## 3. 实测结果
 
 延迟均为**仅检索耗时，不含大模型生成**。关键词命中率需 `--with-answers`（每模式每题一次
