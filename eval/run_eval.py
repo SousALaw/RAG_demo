@@ -111,13 +111,15 @@ def retrieve_sources(app, query: str, mode: str, category: str | None = None) ->
 def evaluate_retrieval(app, dataset, mode: str, category, verbose: bool, label: str) -> list:
     rows = []
     for i, item in enumerate(dataset):
-        start = time.time()
+        start = time.perf_counter()
+        error = None
         try:
             refs = retrieve_sources(app, item["question"], mode, category)
         except Exception as exc:
-            print(f"  [{i + 1}/{len(dataset)}] 检索失败：{exc}")
-            continue
-        latency = time.time() - start
+            # 保留题目和原始顺序，不向评估文件写入可能含有请求信息的异常文本。
+            refs = []
+            error = type(exc).__name__
+        elapsed = time.perf_counter() - start
 
         expected = item.get("expected_sources", [])
         rank = first_hit_rank(refs, expected)
@@ -127,11 +129,15 @@ def evaluate_retrieval(app, dataset, mode: str, category, verbose: bool, label: 
             "rank": rank,
             "source_hit": 1 if rank else 0,
             "recall": {k: recall_at(refs, expected, k) for k in RECALL_KS},
-            "retrieval_latency": latency,
+            "retrieval_latency": elapsed if error is None else None,
+            "retrieval_error": error,
         }
         rows.append(row)
+        if error is not None:
+            print(f"  [{label} {i + 1}/{len(dataset)}] 检索失败 ({error}) {elapsed:.2f}s")
+            continue
         print(f"  [{label} {i + 1}/{len(dataset)}] {'命中' if rank else '未中'} "
-              f"rank={rank or '-'} {latency:.2f}s  {item['question'][:26]}")
+              f"rank={rank or '-'} {elapsed:.2f}s  {item['question'][:26]}")
         if verbose and not rank:
             print(f"      期望={expected}")
             print(f"      实际={refs}")
@@ -180,12 +186,20 @@ def summarize(rows: list, answers: dict) -> dict:
     n = len(rows)
     if n == 0:
         return {}
+    successful = [r for r in rows if r.get("retrieval_error") is None]
+    n_ok = len(successful)
+    hits = sum(r["source_hit"] for r in successful)
     summary = {
         "n": n,
-        "source_hit": sum(r["source_hit"] for r in rows) / n,
+        "n_success": n_ok,
+        "n_failed": n - n_ok,
+        "source_hit": hits / n,
+        "source_hit_success": hits / n_ok if n_ok else None,
         "mrr": sum((1.0 / r["rank"]) if r["rank"] else 0.0 for r in rows) / n,
         "recall": {k: sum(r["recall"][k] for r in rows) / n for k in RECALL_KS},
-        "retrieval_latency": sum(r["retrieval_latency"] for r in rows) / n,
+        "retrieval_latency": (
+            sum(r["retrieval_latency"] for r in successful) / n_ok if n_ok else None
+        ),
     }
     if answers:
         matched = [answers[r["question"]] for r in rows if r["question"] in answers]
@@ -196,7 +210,8 @@ def summarize(rows: list, answers: dict) -> dict:
 
 
 def print_table(results: list, with_answers: bool) -> None:
-    header = ["模式", "召回命中率", "MRR@5", "Recall@1", "Recall@3", "Recall@5", "平均检索延迟"]
+    header = ["模式", "总题数", "成功", "失败", "全题命中率", "成功请求命中率",
+              "MRR@5", "Recall@1", "Recall@3", "Recall@5", "成功请求平均延迟"]
     if with_answers:
         header += ["关键词命中率", "平均端到端延迟"]
 
@@ -207,12 +222,16 @@ def print_table(results: list, with_answers: bool) -> None:
             continue
         row = [
             name,
+            str(s["n"]),
+            str(s["n_success"]),
+            str(s["n_failed"]),
             f"{s['source_hit']:.1%}",
+            f"{s['source_hit_success']:.1%}" if s["n_success"] else "-",
             f"{s['mrr']:.3f}",
             f"{s['recall'][1]:.1%}",
             f"{s['recall'][3]:.1%}",
             f"{s['recall'][5]:.1%}",
-            f"{s['retrieval_latency'] * 1000:.0f}ms",
+            f"{s['retrieval_latency'] * 1000:.0f}ms" if s["n_success"] else "-",
         ]
         if with_answers:
             row += [
@@ -292,7 +311,8 @@ def main() -> int:
         detail[name] = rows
 
     print_table(results, args.with_answers)
-    print("\n列说明：召回命中率=前 5 个来源里含任一期望来源；MRR@5=首个命中来源排名的倒数均值；")
+    print("\n检索失败按未命中计入全题命中率、MRR 和 Recall。成功请求包含正常返回空结果的请求。")
+    print("命中指前 5 个来源里含任一期望来源。MRR@5 为首个命中来源排名的倒数均值。")
     print(f"Recall@K=前 K 个来源里有任一期望来源。三种模式候选预算统一为 {CANDIDATE_BUDGET} 篇。")
     print("说明：baseline 这里取「纯向量 top-5」而不是渐进式链路——渐进式 stage1 常只返回 1 篇，")
     print("      列表长度不同会让 MRR@5 / Recall@1 失去可比性。")
